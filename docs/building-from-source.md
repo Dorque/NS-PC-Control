@@ -40,6 +40,12 @@ Use legacy 8-byte mode when you only want buttons/sticks:
 sudo ./ns-backend -hori
 ```
 
+Use PS3-compatible HID mode for hosts that do not understand the Nintendo Pro Controller USB protocol:
+
+```bash
+sudo ./ns-backend -ps3
+```
+
 > The server automatically creates and binds the HID gadget on startup and cleans up on exit.
 
 > **Note:** To disable UPnP support, add `-DUSE_UPNP=OFF` to the cmake command.

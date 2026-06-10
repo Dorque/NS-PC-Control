@@ -60,7 +60,36 @@ static constexpr uint8_t RUMBLE_MIN_NONZERO = 4;      // floor for a real non-ne
 static constexpr int     RUMBLE_GAIN_PERCENT = 100;
 // Normal-rumble build: decode console rumble into classic low/high packets only.
 static std::string g_usb_serial = "NSBRIDGE000001";
-static bool g_legacy_mode = false;
+
+enum class UsbGadgetMode {
+    Modern,
+    Legacy,
+    Ps3,
+};
+
+static UsbGadgetMode g_usb_mode = UsbGadgetMode::Modern;
+
+static bool is_legacy_mode() { return g_usb_mode == UsbGadgetMode::Legacy; }
+static bool is_ps3_mode() { return g_usb_mode == UsbGadgetMode::Ps3; }
+static bool is_simple_hid_mode() { return is_legacy_mode() || is_ps3_mode(); }
+
+static const char* usb_mode_name() {
+    switch (g_usb_mode) {
+    case UsbGadgetMode::Legacy: return "hori";
+    case UsbGadgetMode::Ps3:    return "ps3";
+    case UsbGadgetMode::Modern:
+    default:                    return "modern";
+    }
+}
+
+static const char* usb_mode_gadget_label() {
+    switch (g_usb_mode) {
+    case UsbGadgetMode::Legacy: return "legacy 8-byte";
+    case UsbGadgetMode::Ps3:    return "PS3-compatible";
+    case UsbGadgetMode::Modern:
+    default:                    return "64-byte motion";
+    }
+}
 
 // Built-in USB gadget lifecycle.  ns-backend can now create/bind the
 // USB gamepad gadget itself on startup and unbind/remove it
@@ -422,6 +451,7 @@ static uint8_t pro_timer_from_us(uint64_t t_us) {
 
 // ── Vendor USB gamepad USB protocol support ─────────────────────────────
 static constexpr size_t PRO_REPORT_SIZE = 64;
+static constexpr size_t PS3_REPORT_SIZE = 19;
 // Full input reports run at the shared 250Hz cadence.
 static constexpr uint64_t PRO_REPORT_INTERVAL_US = 4'000ULL;
 static constexpr int PRO_WRITER_HZ = 1'000'000 / PRO_REPORT_INTERVAL_US;
@@ -488,6 +518,28 @@ struct NS_LOCAL_PACKED ProInputReport21 {
     uint8_t reply_data[49];
 };
 static_assert(sizeof(ProInputReport21) == PRO_REPORT_SIZE, "ProInputReport21 must be 64 bytes");
+
+struct NS_LOCAL_PACKED Ps3InputReport {
+    uint16_t buttons;
+    uint8_t hat;
+    uint8_t lx;
+    uint8_t ly;
+    uint8_t rx;
+    uint8_t ry;
+    uint8_t dpadUpPressure;
+    uint8_t dpadRightPressure;
+    uint8_t dpadDownPressure;
+    uint8_t dpadLeftPressure;
+    uint8_t circlePressure;
+    uint8_t crossPressure;
+    uint8_t squarePressure;
+    uint8_t trianglePressure;
+    uint8_t l1Pressure;
+    uint8_t r1Pressure;
+    uint8_t l2Pressure;
+    uint8_t r2Pressure;
+};
+static_assert(sizeof(Ps3InputReport) == PS3_REPORT_SIZE, "Ps3InputReport must be 19 bytes");
 
 static uint8_t CTRL_MAC_BE[4][6] = {
     {0x02, 0x4E, 0x53, 0x26, 0x06, 0xA0},
@@ -845,6 +897,69 @@ static void hat_to_pro_buttons(uint8_t hat, uint8_t buttons[3]) {
     if (up)    buttons[2] |= 0x02;
     if (right) buttons[2] |= 0x04;
     if (left)  buttons[2] |= 0x08;
+}
+
+static void hat_to_dirs(uint8_t hat, bool& up, bool& down, bool& left, bool& right) {
+    up = down = left = right = false;
+    switch (hat) {
+        case HAT_N:  up = true; break;
+        case HAT_NE: up = true; right = true; break;
+        case HAT_E:  right = true; break;
+        case HAT_SE: down = true; right = true; break;
+        case HAT_S:  down = true; break;
+        case HAT_SW: down = true; left = true; break;
+        case HAT_W:  left = true; break;
+        case HAT_NW: up = true; left = true; break;
+        default: break;
+    }
+}
+
+static void build_ps3_report(const HIDReport& in, Ps3InputReport& out) {
+    memset(&out, 0, sizeof(out));
+
+    out.hat = in.hat <= HAT_NW ? in.hat : HAT_NEUTRAL;
+    out.lx = in.lx;
+    out.ly = in.ly;
+    out.rx = in.rx;
+    out.ry = in.ry;
+
+    const bool square   = (in.buttons & BTN_Y) != 0; // left face
+    const bool cross    = (in.buttons & BTN_B) != 0; // bottom face
+    const bool circle   = (in.buttons & BTN_A) != 0; // right face
+    const bool triangle = (in.buttons & BTN_X) != 0; // top face
+    const bool l1       = (in.buttons & BTN_L) != 0;
+    const bool r1       = (in.buttons & BTN_R) != 0;
+    const bool l2       = (in.buttons & BTN_ZL) != 0;
+    const bool r2       = (in.buttons & BTN_ZR) != 0;
+
+    if (square)                      out.buttons |= (uint16_t)(1u << 0);
+    if (cross)                       out.buttons |= (uint16_t)(1u << 1);
+    if (circle)                      out.buttons |= (uint16_t)(1u << 2);
+    if (triangle)                    out.buttons |= (uint16_t)(1u << 3);
+    if (l1)                          out.buttons |= (uint16_t)(1u << 4);
+    if (r1)                          out.buttons |= (uint16_t)(1u << 5);
+    if (l2)                          out.buttons |= (uint16_t)(1u << 6);
+    if (r2)                          out.buttons |= (uint16_t)(1u << 7);
+    if (in.buttons & BTN_MINUS)      out.buttons |= (uint16_t)(1u << 8);
+    if (in.buttons & BTN_PLUS)       out.buttons |= (uint16_t)(1u << 9);
+    if (in.buttons & BTN_LSTICK)     out.buttons |= (uint16_t)(1u << 10);
+    if (in.buttons & BTN_RSTICK)     out.buttons |= (uint16_t)(1u << 11);
+    if (in.buttons & BTN_HOME)       out.buttons |= (uint16_t)(1u << 12);
+
+    bool up, down, left, right;
+    hat_to_dirs(in.hat, up, down, left, right);
+    out.dpadUpPressure = up ? 255 : 0;
+    out.dpadRightPressure = right ? 255 : 0;
+    out.dpadDownPressure = down ? 255 : 0;
+    out.dpadLeftPressure = left ? 255 : 0;
+    out.circlePressure = circle ? 255 : 0;
+    out.crossPressure = cross ? 255 : 0;
+    out.squarePressure = square ? 255 : 0;
+    out.trianglePressure = triangle ? 255 : 0;
+    out.l1Pressure = l1 ? 255 : 0;
+    out.r1Pressure = r1 ? 255 : 0;
+    out.l2Pressure = l2 ? 255 : 0;
+    out.r2Pressure = r2 ? 255 : 0;
 }
 
 static void apply_input_controls_to_pro21(const ExtendedHIDReport& src, ProInputReport21& out) {
@@ -1229,6 +1344,83 @@ static const uint8_t PRO_CONTROLLER_REPORT_DESC[] = {
     0x85, 0x82, 0x09, 0x06, 0x75, 0x08, 0x95, 0x3F, 0x91, 0x83, 0xC0
 };
 
+// UnoJoy-style PS3-compatible gamepad descriptor, matching the Arduino
+// GamepadPS3HID sketch's 19-byte input report plus 8-byte vendor feature report.
+static const uint8_t PS3_REPORT_DESC[] = {
+    0x05, 0x01,        // Usage Page (Generic Desktop)
+    0x09, 0x05,        // Usage (Game Pad)
+    0xA1, 0x01,        // Collection (Application)
+
+    0x05, 0x09,        //   Usage Page (Button)
+    0x19, 0x01,        //   Usage Minimum (Button 1)
+    0x29, 0x0E,        //   Usage Maximum (Button 14)
+    0x15, 0x00,        //   Logical Minimum (0)
+    0x25, 0x01,        //   Logical Maximum (1)
+    0x35, 0x00,        //   Physical Minimum (0)
+    0x45, 0x01,        //   Physical Maximum (1)
+    0x75, 0x01,        //   Report Size (1)
+    0x95, 0x0E,        //   Report Count (14)
+    0x81, 0x02,        //   Input (Data, Variable, Absolute)
+    0x75, 0x01,        //   Report Size (1)
+    0x95, 0x02,        //   Report Count (2)
+    0x81, 0x01,        //   Input (Constant)
+
+    0x05, 0x01,        //   Usage Page (Generic Desktop)
+    0x09, 0x39,        //   Usage (Hat switch)
+    0x15, 0x00,        //   Logical Minimum (0)
+    0x25, 0x07,        //   Logical Maximum (7)
+    0x35, 0x00,        //   Physical Minimum (0)
+    0x46, 0x3B, 0x01,  //   Physical Maximum (315)
+    0x65, 0x14,        //   Unit (English Rotation, degrees)
+    0x75, 0x04,        //   Report Size (4)
+    0x95, 0x01,        //   Report Count (1)
+    0x81, 0x42,        //   Input (Data, Variable, Absolute, Null State)
+    0x75, 0x01,        //   Report Size (1)
+    0x95, 0x04,        //   Report Count (4)
+    0x81, 0x01,        //   Input (Constant)
+
+    0x05, 0x01,        //   Usage Page (Generic Desktop)
+    0x09, 0x30,        //   Usage (X)
+    0x09, 0x31,        //   Usage (Y)
+    0x09, 0x32,        //   Usage (Z)
+    0x09, 0x35,        //   Usage (Rz)
+    0x15, 0x00,        //   Logical Minimum (0)
+    0x26, 0xFF, 0x00,  //   Logical Maximum (255)
+    0x35, 0x00,        //   Physical Minimum (0)
+    0x46, 0xFF, 0x00,  //   Physical Maximum (255)
+    0x66, 0x00, 0x00,  //   Unit (None)
+    0x75, 0x08,        //   Report Size (8)
+    0x95, 0x04,        //   Report Count (4)
+    0x81, 0x02,        //   Input (Data, Variable, Absolute)
+
+    0x06, 0x00, 0xFF,  //   Usage Page (Vendor Defined)
+    0x09, 0x20,        //   Usage 0x20
+    0x09, 0x21,        //   Usage 0x21
+    0x09, 0x22,        //   Usage 0x22
+    0x09, 0x23,        //   Usage 0x23
+    0x09, 0x24,        //   Usage 0x24
+    0x09, 0x25,        //   Usage 0x25
+    0x09, 0x26,        //   Usage 0x26
+    0x09, 0x27,        //   Usage 0x27
+    0x09, 0x28,        //   Usage 0x28
+    0x09, 0x29,        //   Usage 0x29
+    0x09, 0x2A,        //   Usage 0x2A
+    0x09, 0x2B,        //   Usage 0x2B
+    0x75, 0x08,        //   Report Size (8)
+    0x95, 0x0C,        //   Report Count (12)
+    0x81, 0x02,        //   Input (Data, Variable, Absolute)
+
+    0x0A, 0x21, 0x26,  //   Usage 0x2621
+    0x95, 0x08,        //   Report Count (8)
+    0xB1, 0x02,        //   Feature (Data, Variable, Absolute)
+
+    0xC0               // End Collection
+};
+
+[[maybe_unused]] static const uint8_t PS3_MAGIC_INIT_BYTES[] = {
+    0x21, 0x26, 0x01, 0x07, 0x00, 0x00, 0x00, 0x00
+};
+
 static const uint8_t LEGACY_REPORT_DESC[] = {
     0x05,0x01,0x09,0x05,0xA1,0x01,0x15,0x00,0x25,0x01,0x35,0x00,0x45,0x01,0x75,0x01,
     0x95,0x0D,0x05,0x09,0x19,0x01,0x29,0x0D,0x81,0x02,0x95,0x03,0x81,0x01,0x05,0x01,
@@ -1334,6 +1526,63 @@ static std::string first_udc_name() {
     return out;
 }
 
+static const char* gadget_report_length_text() {
+    if (is_legacy_mode()) return "8";
+    if (is_ps3_mode()) return "19";
+    return "64";
+}
+
+static const uint8_t* gadget_report_desc(size_t& len) {
+    if (is_legacy_mode()) {
+        len = sizeof(LEGACY_REPORT_DESC);
+        return LEGACY_REPORT_DESC;
+    }
+    if (is_ps3_mode()) {
+        len = sizeof(PS3_REPORT_DESC);
+        return PS3_REPORT_DESC;
+    }
+    len = sizeof(PRO_CONTROLLER_REPORT_DESC);
+    return PRO_CONTROLLER_REPORT_DESC;
+}
+
+static const char* gadget_bcd_device_text() {
+    if (is_legacy_mode()) return "0x0200";
+    if (is_ps3_mode()) return "0x0100";
+    return "0x0210";
+}
+
+static const char* gadget_id_vendor_text() {
+    if (is_legacy_mode()) return "0x0F0D";
+    if (is_ps3_mode()) return "0x054C";
+    return "0x057e";
+}
+
+static const char* gadget_id_product_text() {
+    if (is_legacy_mode()) return "0x0092";
+    if (is_ps3_mode()) return "0x0268";
+    return "0x2009";
+}
+
+static const char* gadget_device_class_text() {
+    return is_legacy_mode() ? "0xFF" : "0x00";
+}
+
+static const char* gadget_serial_text() {
+    if (is_legacy_mode()) return "000000000001";
+    if (is_ps3_mode()) return "NSPS3000001";
+    return g_usb_serial.c_str();
+}
+
+static const char* gadget_product_text() {
+    if (is_legacy_mode()) return "Legacy USB Gamepad";
+    if (is_ps3_mode()) return "PS3 USB Gamepad";
+    return "Motion USB Gamepad";
+}
+
+static const char* gadget_bm_attributes_text() {
+    return is_ps3_mode() ? "0x80" : (is_legacy_mode() ? "0x80" : "0xA0");
+}
+
 static bool create_hid_function(int id) {
     char func[256];
     std::snprintf(func, sizeof(func), "%s/functions/hid.usb%d", GADGET_DIR, id);
@@ -1347,14 +1596,12 @@ static bool create_hid_function(int id) {
     if (!write_text_file(path, "0")) return false;
 
     std::snprintf(path, sizeof(path), "%s/report_length", func);
-    if (!write_text_file(path, g_legacy_mode ? "8" : "64")) return false;
+    if (!write_text_file(path, gadget_report_length_text())) return false;
 
     std::snprintf(path, sizeof(path), "%s/report_desc", func);
-    if (g_legacy_mode) {
-        if (!write_bytes_file(path, LEGACY_REPORT_DESC, sizeof(LEGACY_REPORT_DESC))) return false;
-    } else {
-        if (!write_bytes_file(path, PRO_CONTROLLER_REPORT_DESC, sizeof(PRO_CONTROLLER_REPORT_DESC))) return false;
-    }
+    size_t desc_len = 0;
+    const uint8_t* desc = gadget_report_desc(desc_len);
+    if (!write_bytes_file(path, desc, desc_len)) return false;
 
     char link_path[320];
     std::snprintf(link_path, sizeof(link_path), "%s/hid.usb%d", CONFIG_DIR, id);
@@ -1428,7 +1675,7 @@ static bool setup_gadget_builtin(bool force, const char* reason) {
     std::printf("[gadget] %s; creating built-in %d-interface %s gadget\n",
                 reason ? reason : "HID gadget not ready",
                 HID_PORT_COUNT,
-                g_legacy_mode ? "legacy 8-byte" : "64-byte motion");
+                usb_mode_gadget_label());
 
     // Try to load and mount configfs.  Ignore failures here because both may
     // already be active on systems that previously used setup_gadget.sh.
@@ -1465,28 +1712,28 @@ static bool setup_gadget_builtin(bool force, const char* reason) {
     if (!mkdir_if_needed(strings_dir.c_str())) return false;
     if (!mkdir_if_needed(join_path(GADGET_DIR, "configs").c_str())) return false;
     if (!mkdir_if_needed(configs_dir.c_str())) return false;
-    if (g_legacy_mode) {
+    if (is_legacy_mode()) {
         if (!mkdir_if_needed(join_path(configs_dir, "strings").c_str())) return false;
         if (!mkdir_if_needed(config_strings_dir.c_str())) return false;
     }
     if (!mkdir_if_needed(functions_dir.c_str())) return false;
 
-    if (!write_text_file(join_path(GADGET_DIR, "bcdDevice").c_str(), g_legacy_mode ? "0x0200" : "0x0210")) return false;
+    if (!write_text_file(join_path(GADGET_DIR, "bcdDevice").c_str(), gadget_bcd_device_text())) return false;
     if (!write_text_file(join_path(GADGET_DIR, "bcdUSB").c_str(), "0x0200")) return false;
-    if (!write_text_file(join_path(GADGET_DIR, "idVendor").c_str(), g_legacy_mode ? "0x0F0D" : "0x057e")) return false;
-    if (!write_text_file(join_path(GADGET_DIR, "idProduct").c_str(), g_legacy_mode ? "0x0092" : "0x2009")) return false;
-    if (!write_text_file(join_path(GADGET_DIR, "bDeviceClass").c_str(), g_legacy_mode ? "0xFF" : "0x00")) return false;
-    if (!write_text_file(join_path(GADGET_DIR, "bDeviceSubClass").c_str(), g_legacy_mode ? "0xFF" : "0x00")) return false;
-    if (!write_text_file(join_path(GADGET_DIR, "bDeviceProtocol").c_str(), g_legacy_mode ? "0xFF" : "0x00")) return false;
+    if (!write_text_file(join_path(GADGET_DIR, "idVendor").c_str(), gadget_id_vendor_text())) return false;
+    if (!write_text_file(join_path(GADGET_DIR, "idProduct").c_str(), gadget_id_product_text())) return false;
+    if (!write_text_file(join_path(GADGET_DIR, "bDeviceClass").c_str(), gadget_device_class_text())) return false;
+    if (!write_text_file(join_path(GADGET_DIR, "bDeviceSubClass").c_str(), gadget_device_class_text())) return false;
+    if (!write_text_file(join_path(GADGET_DIR, "bDeviceProtocol").c_str(), gadget_device_class_text())) return false;
 
     // USB descriptor serial belongs here, not in the controller SPI area.
-    if (!write_text_file(join_path(strings_dir, "serialnumber").c_str(), g_legacy_mode ? "000000000001" : g_usb_serial.c_str())) return false;
+    if (!write_text_file(join_path(strings_dir, "serialnumber").c_str(), gadget_serial_text())) return false;
     if (!write_text_file(join_path(strings_dir, "manufacturer").c_str(), "NS Bridge")) return false;
-    if (!write_text_file(join_path(strings_dir, "product").c_str(), g_legacy_mode ? "Legacy USB Gamepad" : "Motion USB Gamepad")) return false;
+    if (!write_text_file(join_path(strings_dir, "product").c_str(), gadget_product_text())) return false;
 
     if (!write_text_file(join_path(configs_dir, "MaxPower").c_str(), "500")) return false;
-    if (!write_text_file(join_path(configs_dir, "bmAttributes").c_str(), g_legacy_mode ? "0x80" : "0xA0")) return false;
-    if (g_legacy_mode) {
+    if (!write_text_file(join_path(configs_dir, "bmAttributes").c_str(), gadget_bm_attributes_text())) return false;
+    if (is_legacy_mode()) {
         if (!write_text_file(join_path(config_strings_dir, "configuration").c_str(), "USB 4-Player Hub Config")) return false;
     }
 
@@ -1528,24 +1775,28 @@ static bool run_gadget_setup_if_needed(bool force, const char* reason) {
     return setup_gadget_builtin(force, reason);
 }
 
-static void drain_hid_output_queue(int fd) {
+static void drain_hid_output_queue(int fd, size_t report_size = PRO_REPORT_SIZE) {
     if (fd < 0) return;
 
     uint8_t discard[PRO_REPORT_SIZE];
+    if (report_size > sizeof(discard)) report_size = sizeof(discard);
     for (int i = 0; i < 32; ++i) {
         struct pollfd pfd = {fd, POLLIN, 0};
         if (poll(&pfd, 1, 0) <= 0 || !(pfd.revents & POLLIN)) break;
-        ssize_t r = read(fd, discard, sizeof(discard));
+        ssize_t r = read(fd, discard, report_size);
         if (r <= 0) break;
     }
 }
 
 // ── Smart Multiplexer HID Writer Thread ───────────────────────────────────────
-static void legacy_writer_thread(int hz) {
+static void simple_hid_writer_thread(int hz) {
     const auto tick = us(1'000'000 / hz);
     int fds[HID_PORT_COUNT] = {-1, -1, -1, -1};
     std::string devs[HID_PORT_COUNT] = {"/dev/hidg0", "/dev/hidg1", "/dev/hidg2", "/dev/hidg3"};
     bool was_connected = false;
+    const bool ps3_mode = is_ps3_mode();
+    const char* mode_name = usb_mode_name();
+    const int open_flags = ps3_mode ? (O_RDWR | O_NONBLOCK) : (O_WRONLY | O_NONBLOCK);
 
     struct HwSlot { int client_idx = -1; int sub_idx = -1; };
     HwSlot hw_slots[HID_PORT_COUNT];
@@ -1554,7 +1805,7 @@ static void legacy_writer_thread(int hz) {
         bool all_open = true;
         for (int i = 0; i < HID_PORT_COUNT; ++i) {
             if (fds[i] < 0) {
-                fds[i] = open(devs[i].c_str(), O_WRONLY | O_NONBLOCK);
+                fds[i] = open(devs[i].c_str(), open_flags);
                 if (fds[i] < 0) all_open = false;
             }
         }
@@ -1563,18 +1814,22 @@ static void legacy_writer_thread(int hz) {
             for (int i = 0; i < HID_PORT_COUNT; ++i) {
                 if (fds[i] >= 0) { close(fds[i]); fds[i] = -1; }
             }
-            run_gadget_setup_if_needed(false, "requested legacy /dev/hidg* nodes could not all be opened");
+            run_gadget_setup_if_needed(false, "requested simple HID /dev/hidg* nodes could not all be opened");
             for (int wait_i = 0; wait_i < 50 && g_running.load(std::memory_order_relaxed); ++wait_i) std::this_thread::sleep_for(ms(10));
             continue;
         }
 
         if (g_verbose || !was_connected)
-            std::printf("%dx legacy /dev/hidg* opened\n", HID_PORT_COUNT);
+            std::printf("%dx %s /dev/hidg* opened\n", HID_PORT_COUNT, mode_name);
         was_connected = true;
 
         auto next = Clock::now() + tick;
-        HIDReport prev[HID_PORT_COUNT];
-        for (int i = 0; i < HID_PORT_COUNT; ++i) prev[i].buttons = 0xFFFF;
+        HIDReport prev_legacy[HID_PORT_COUNT];
+        Ps3InputReport prev_ps3[HID_PORT_COUNT];
+        for (int i = 0; i < HID_PORT_COUNT; ++i) {
+            prev_legacy[i].buttons = 0xFFFF;
+            memset(&prev_ps3[i], 0xFF, sizeof(prev_ps3[i]));
+        }
         bool error_shown = false;
         bool timeout_printed[MAX_CLIENTS] = {};
 
@@ -1688,7 +1943,7 @@ static void legacy_writer_thread(int hz) {
                         hw_slots[chosen].client_idx = c;
                         hw_slots[chosen].sub_idx = s;
                         if (g_verbose)
-                            std::printf("Map -> PC %d (Pad %d) took console legacy Port %d\n", c + 1, s + 1, chosen + 1);
+                            std::printf("Map -> PC %d (Pad %d) took console %s Port %d\n", c + 1, s + 1, mode_name, chosen + 1);
                     }
                 }
             }
@@ -1707,17 +1962,36 @@ static void legacy_writer_thread(int hz) {
 
             bool ok = true;
             static_assert(sizeof(HIDReport) == 8, "HIDReport size mismatch with legacy HID gadget descriptor");
+            static_assert(sizeof(Ps3InputReport) == PS3_REPORT_SIZE, "PS3 HID report size mismatch");
             for (int h = 0; h < HID_PORT_COUNT; ++h) {
-                if (out_reports[h] == prev[h]) continue;
-                ssize_t w = write(fds[h], &out_reports[h], sizeof(HIDReport));
+                const void* report_data = &out_reports[h];
+                size_t report_size = sizeof(HIDReport);
+
+                Ps3InputReport ps3_report{};
+                if (ps3_mode) {
+                    build_ps3_report(out_reports[h], ps3_report);
+                    if (memcmp(&ps3_report, &prev_ps3[h], sizeof(ps3_report)) == 0) continue;
+                    report_data = &ps3_report;
+                    report_size = sizeof(ps3_report);
+                } else {
+                    if (out_reports[h] == prev_legacy[h]) continue;
+                }
+
+                ssize_t w = write(fds[h], report_data, report_size);
                 if (w < 0) {
                     if (errno != EAGAIN && errno != EWOULDBLOCK) ok = false;
-                } else if (w == (ssize_t)sizeof(HIDReport)) {
-                    prev[h] = out_reports[h];
+                } else if (w == (ssize_t)report_size) {
+                    if (ps3_mode) prev_ps3[h] = ps3_report;
+                    else prev_legacy[h] = out_reports[h];
                     ++g_hid_writes;
                 } else if (w > 0) {
                     ok = false;
                 }
+            }
+
+            if (ps3_mode) {
+                for (int h = 0; h < HID_PORT_COUNT; ++h)
+                    drain_hid_output_queue(fds[h], PS3_REPORT_SIZE);
             }
 
             if (!ok) {
@@ -1733,16 +2007,23 @@ static void legacy_writer_thread(int hz) {
     neutral.reset();
     for (int i = 0; i < HID_PORT_COUNT; ++i) {
         if (fds[i] >= 0) {
-            ssize_t unused = write(fds[i], &neutral, sizeof(HIDReport));
-            (void)unused;
+            if (ps3_mode) {
+                Ps3InputReport ps3_neutral{};
+                build_ps3_report(neutral, ps3_neutral);
+                ssize_t unused = write(fds[i], &ps3_neutral, sizeof(ps3_neutral));
+                (void)unused;
+            } else {
+                ssize_t unused = write(fds[i], &neutral, sizeof(HIDReport));
+                (void)unused;
+            }
             close(fds[i]);
         }
     }
 }
 
 static void writer_thread(int hz) {
-    if (g_legacy_mode) {
-        legacy_writer_thread(hz);
+    if (is_simple_hid_mode()) {
+        simple_hid_writer_thread(hz);
         return;
     }
 
@@ -4379,7 +4660,10 @@ int main(int argc, char** argv) {
             }
         }
         else if (a == "-v")               g_verbose  = true;
-        else if (a == "-hori")          g_legacy_mode = true;
+        else if (a == "-hori" || a == "-legacy")
+            g_usb_mode = UsbGadgetMode::Legacy;
+        else if (a == "-ps3")
+            g_usb_mode = UsbGadgetMode::Ps3;
         else if (a == "--upnp")           do_upnp    = true;
         else if (a == "-w") {
             web_mode = WebServerMode::WebApp;
@@ -4389,7 +4673,7 @@ int main(int argc, char** argv) {
                 web_port = 8080;
         }
         else if (a == "-h") {
-            puts("ns-backend  [-b ADDR[:PORT]|PORT] [--upnp] [-w [WEB_PORT]] [-v] [-hori]");
+            puts("ns-backend  [-b ADDR[:PORT]|PORT] [--upnp] [-w [WEB_PORT]] [-v] [-hori|-legacy|-ps3]");
             puts("");
             puts("  By default, UDP and WebSocket input are both enabled.");
             puts("  WebSocket listens on port 8080 and does not serve the browser webapp.");
@@ -4397,7 +4681,8 @@ int main(int argc, char** argv) {
             puts("  -b ADDR[:PORT]  Bind UDP to an address and optional port.");
             puts("  -b PORT         Keep 0.0.0.0 with a custom UDP port.");
             puts("  -w [PORT]       Serve the browser webapp too, using this port or 8080.");
-            puts("  -hori           Expose the legacy 8-byte HORI controller gadget.");
+            puts("  -hori, -legacy  Expose the legacy 8-byte HORI controller gadget.");
+            puts("  -ps3            Expose a 19-byte PS3-compatible HID gamepad gadget.");
             puts("                  Default mode exposes the 64-byte motion/rumble gadget.");
             puts("");
             return 0;
@@ -4445,7 +4730,7 @@ int main(int argc, char** argv) {
     
     std::printf("UDP %s:%u writer=%d Hz mode=%s\n",
                 bind_addr.c_str(), port, PRO_WRITER_HZ,
-                g_legacy_mode ? "hori" : "modern");
+                usb_mode_name());
     std::thread wt(writer_thread, PRO_WRITER_HZ);
     std::thread st(stats_thread);
 
@@ -4477,9 +4762,11 @@ int main(int argc, char** argv) {
                 memcpy(&probe, udp_rx.data(), sizeof(probe));
                 if (probe.magic == SERVER_INFO_MAGIC && probe.version == SERVER_INFO_VERSION) {
                     ServerInfoReply reply{};
-                    reply.backend = g_legacy_mode ? SERVER_BACKEND_LEGACY : SERVER_BACKEND_PRO;
-                    reply.udp_interval_ms = g_legacy_mode ? LEGACY_UDP_INTERVAL_MS : PRO_UDP_INTERVAL_MS;
-                    reply.udp_hz = g_legacy_mode ? LEGACY_UDP_HZ : PRO_UDP_HZ;
+                    if (is_legacy_mode()) reply.backend = SERVER_BACKEND_LEGACY;
+                    else if (is_ps3_mode()) reply.backend = SERVER_BACKEND_PS3;
+                    else reply.backend = SERVER_BACKEND_PRO;
+                    reply.udp_interval_ms = is_legacy_mode() ? LEGACY_UDP_INTERVAL_MS : PRO_UDP_INTERVAL_MS;
+                    reply.udp_hz = is_legacy_mode() ? LEGACY_UDP_HZ : PRO_UDP_HZ;
                     sendto(sock, &reply, sizeof(reply), 0, (sockaddr*)&sender, slen);
                     continue;
                 }

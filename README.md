@@ -47,19 +47,26 @@ https://github.com/user-attachments/assets/aef8eb25-dd14-4335-a3f7-b1953800f856
 
 ## Controller Emulation Modes
 
-The Raspberry Pi server can emulate **two different controller profiles**, selected at runtime:
+The Raspberry Pi server can emulate **three different controller profiles**, selected at runtime:
 
-| Feature | Legacy 8-byte mode | Modern 64-byte mode |
-|---------|--------------------|---------------------|
-| HID report size | 8 bytes | 64 bytes |
-| **Latency** | **Fastest** | Slightly larger packets |
-| **Gyro** | **No** | **Yes** |
-| **Rumble** | **No** | **Yes** (bidirectional, console to PC) |
+| Feature | Legacy 8-byte mode | Modern 64-byte mode | PS3-compatible mode |
+|---------|--------------------|---------------------|---------------------|
+| HID report size | 8 bytes | 64 bytes | 19 bytes |
+| USB profile | HORI-style gamepad | Nintendo Pro-style gamepad | PS3 HID gamepad |
+| **Latency** | **Fastest** | Low | Low |
+| **Gyro** | **No** | **Yes** | **No** |
+| **Rumble** | **No** | **Yes** (bidirectional, console to PC) | **No** |
 
-Default mode is modern 64-byte. Use `-legacy` when you want the 8-byte mode:
+Default mode is modern 64-byte. Use `-legacy` or `-hori` when you want the 8-byte mode:
 
 ```bash
 sudo chrt -f 99 ./ns-backend -legacy
+```
+
+Use `-ps3` when you want a PS3-compatible HID gamepad profile for hosts that do not understand the Nintendo Pro Controller USB protocol:
+
+```bash
+sudo chrt -f 99 ./ns-backend -ps3
 ```
 
 ---
@@ -81,7 +88,7 @@ Detailed guides and technical information are in the `docs/` folder:
 
 * **[Raspberry Pi System Setup](docs/raspberry-pi-setup.md)** - Enabling USB gadget mode and automating on boot.
 * **[Building from Source](docs/building-from-source.md)** - Compiling the client (Windows/Mac/Linux) and server from scratch.
-* **[Controller Modes](docs/controller-modes.md)** - Legacy vs modern backend mode, gyro, rumble, and how to choose.
+* **[Controller Modes](docs/controller-modes.md)** - Legacy, modern, and PS3 backend modes, gyro, rumble, and how to choose.
 * **[Macros](docs/macros.md)** - Recording and replaying button sequences for speedruns and TAS.
 * **[Architecture & Security](docs/architecture.md)** - Latency optimization tips and HMAC-SHA256 protocol details.
 * **[Web App & Mobile Controls](docs/web-app.md)** - Using the embedded web interface and mobile touch controls.

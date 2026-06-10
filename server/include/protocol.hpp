@@ -50,6 +50,7 @@ enum ServerBackend : uint8_t {
     SERVER_BACKEND_UNKNOWN = 0,
     SERVER_BACKEND_LEGACY  = 1,
     SERVER_BACKEND_PRO     = 2,
+    SERVER_BACKEND_PS3     = 3,
 };
 
 // ── Buttons / hats / flags ───────────────────────────────────────────────────
